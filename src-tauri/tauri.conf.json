@@ -32,7 +32,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI0M0FEMERFNUVGNUU3OTQKUldTVTUvVmUzdEE2SlBLN2hPdWZLWWhDRCsrZjZLa3Q5M2dmVktYdm1EckkyTmJMTkw4L2htM0QK",
       "endpoints": [
-        "https://github.com/csvt1nguyenson/ViewIndex/releases/latest/download/latest.json"
+        "https://github.com/sellingmysoulz/ViewIndex/releases/latest/download/latest.json"
       ]
     }
   },
