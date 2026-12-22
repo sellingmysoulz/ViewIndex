@@ -10,27 +10,15 @@ jobs:
   release:
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: 'windows-latest'
-            args: ''
-
-    runs-on: ${{ matrix.platform }}
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Prepare Standalone Binaries (yt-dlp & ffmpeg)
+      - name: Prepare Standalone Binaries (yt-dlp, ffmpeg & Deno)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "src-tauri/bin"
@@ -44,6 +32,12 @@ jobs:
           Copy-Item $ffmpegExe.FullName -Destination "src-tauri/bin/ffmpeg.exe" -Force
           Remove-Item -Recurse -Force "ffmpeg.zip", "ffmpeg_extracted"
 
+          # yt-dlp cần JS runtime để giải thử thách của YouTube; phải nằm cạnh yt-dlp.exe
+          Write-Host "Downloading Deno..."
+          Invoke-WebRequest -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile "deno.zip"
+          Expand-Archive -Path "deno.zip" -DestinationPath "src-tauri/bin" -Force
+          Remove-Item -Force "deno.zip"
+
       - name: Build Tauri App & Create GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -56,4 +50,3 @@ jobs:
           releaseBody: 'Xem chi tiết các thay đổi của phiên bản ViewIndex ${{ github.ref_name }}'
           releaseDraft: false
           prerelease: false
-          args: ${{ matrix.args }}
