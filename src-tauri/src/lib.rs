@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Read};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -11,7 +12,31 @@ use tauri_plugin_updater::UpdaterExt;
 static AUDIT_PID: Mutex<Option<u32>> = Mutex::new(None);
 static AUDIT_CANCELLED: AtomicBool = AtomicBool::new(false);
 
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+/// Tạo tiến trình con không bật cửa sổ console trên Windows.
+fn hidden_command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd
+}
+
+/// Lệnh yt-dlp kèm sẵn đường dẫn ffmpeg và cookies (nếu có chọn).
+/// Deno nằm cùng thư mục với yt-dlp.exe nên yt-dlp tự tìm thấy.
+fn ytdlp_command(cookies_browser: Option<&str>) -> Command {
+    let mut cmd = hidden_command(get_tool_path("yt-dlp"));
+    if let Some(ffdir) = get_ffmpeg_dir() {
+        cmd.arg("--ffmpeg-location").arg(ffdir);
+    }
+    if let Some(browser) = selected_browser(cookies_browser) {
+        cmd.arg("--cookies-from-browser").arg(browser);
+    }
+    cmd
+}
+
+fn selected_browser(choice: Option<&str>) -> Option<&str> {
+    choice.map(str::trim).filter(|b| !b.is_empty() && *b != "none")
+}
 
 /// Tìm đường dẫn file thực thi đi kèm app (yt-dlp hoặc ffmpeg).
 /// Ưu tiên: thư mục bin/ cùng cấp exe > cùng cấp exe > fallback tìm trong PATH hệ thống.
@@ -50,8 +75,6 @@ fn get_ffmpeg_dir() -> Option<String> {
 pub struct SystemStatus {
     pub ytdlp_installed: bool,
     pub ytdlp_version: String,
-    pub ffmpeg_installed: bool,
-    pub downloads_dir: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -61,9 +84,6 @@ pub struct ProgressPayload {
     pub eta: String,
     pub total: String,
     pub status: String,
-    pub is_done: bool,
-    pub is_error: bool,
-    pub file_path: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -75,63 +95,29 @@ pub struct SubtitleBatchResult {
     pub failed: u32,
 }
 
-#[tauri::command]
-fn check_system() -> SystemStatus {
-    let mut cmd = Command::new(get_tool_path("yt-dlp"));
-    cmd.arg("--version");
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let (ytdlp_installed, ytdlp_version) = match cmd.output() {
-        Ok(output) if output.status.success() => {
-            let ver = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            (true, ver)
-        }
-        _ => (false, String::new()),
-    };
-
-    let mut ffmpeg_cmd = Command::new("ffmpeg");
-    ffmpeg_cmd.arg("-version");
-    #[cfg(target_os = "windows")]
-    ffmpeg_cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let ffmpeg_installed = match ffmpeg_cmd.output() {
-        Ok(output) => output.status.success(),
-        _ => false,
-    };
-
-    let downloads_dir = dirs::download_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Downloads".to_string());
-
-    SystemStatus {
-        ytdlp_installed,
-        ytdlp_version,
-        ffmpeg_installed,
-        downloads_dir,
-    }
+fn ytdlp_version() -> Option<String> {
+    let out = hidden_command(get_tool_path("yt-dlp"))
+        .arg("--version")
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn get_current_ytdlp_version() -> String {
-    let mut cmd = Command::new(get_tool_path("yt-dlp"));
-    cmd.arg("--version");
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    match cmd.output() {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        _ => "Mới nhất".to_string(),
+#[tauri::command(async)]
+fn check_system() -> SystemStatus {
+    let version = ytdlp_version();
+    SystemStatus {
+        ytdlp_installed: version.is_some(),
+        ytdlp_version: version.unwrap_or_default(),
     }
 }
 
 #[tauri::command]
 async fn update_ytdlp() -> Result<String, String> {
-    let mut cmd = Command::new(get_tool_path("yt-dlp"));
-    cmd.arg("-U");
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let output = cmd
+    let output = hidden_command(get_tool_path("yt-dlp"))
+        .arg("-U")
         .output()
         .map_err(|e| format!("Không thể chạy yt-dlp: {}", e))?;
     if !output.status.success() {
@@ -142,7 +128,7 @@ async fn update_ytdlp() -> Result<String, String> {
     }
     Ok(format!(
         "yt-dlp hiện tại là phiên bản: {}",
-        get_current_ytdlp_version()
+        ytdlp_version().unwrap_or_else(|| "Mới nhất".to_string())
     ))
 }
 
@@ -157,16 +143,53 @@ fn is_cookie_extraction_error(raw_err: &str) -> bool {
 }
 
 fn is_bot_challenge_error(raw_err: &str) -> bool {
+    // Không dò "confirm you": câu "confirm your age" là giới hạn tuổi, không phải chặn bot.
     let lower = raw_err.to_lowercase();
-    lower.contains("not a bot")
-        || lower.contains("confirm you")
-        || (lower.contains("bot") && lower.contains("sign in"))
+    lower.contains("not a bot") || lower.contains("captcha challenge")
+}
+
+fn is_rate_limit_error(raw_err: &str) -> bool {
+    let lower = raw_err.to_lowercase();
+    lower.contains("http error 429")
+        || lower.contains("too many requests")
+        || lower.contains("rate-limited")
+        || lower.contains("available, try again later")
+}
+
+fn is_geo_error(raw_err: &str) -> bool {
+    raw_err
+        .to_lowercase()
+        .contains("available in your country")
+}
+
+/// Lỗi chỉ chặn luồng phát: thông tin video trên trang web thường vẫn đọc được.
+fn is_playback_blocked_error(raw_err: &str) -> bool {
+    let lower = raw_err.to_lowercase();
+    is_bot_challenge_error(raw_err)
+        || is_rate_limit_error(raw_err)
+        || is_geo_error(raw_err)
+        || lower.contains("requested format is not available")
+        || lower.contains("no video formats found")
 }
 
 fn format_ytdlp_error(raw_err: &str) -> String {
     let lower = raw_err.to_lowercase();
 
-    // 1. Video deleted / removed / private / unavailable
+    // Các lỗi chặn phải xét trước: YouTube cũng mở đầu chúng bằng "Video unavailable".
+    if is_bot_challenge_error(raw_err) {
+        return "YouTube đang nghi ngờ mạng/máy này là bot nên chặn phân tích. Cách xử lý: (1) bấm 'Update yt-dlp' rồi thử lại; (2) đăng nhập YouTube trên Firefox và chọn Cookies: Firefox; (3) tắt VPN/proxy hoặc đổi mạng (ví dụ phát 4G).".to_string();
+    }
+    if is_rate_limit_error(raw_err) {
+        return "YouTube đang tạm giới hạn mạng này do gửi quá nhiều yêu cầu, có thể kéo dài tới 1 giờ. Vui lòng chờ rồi thử lại, hoặc đổi mạng.".to_string();
+    }
+    if is_geo_error(raw_err) {
+        return "Video bị chặn khu vực địa lý: Chủ sở hữu kênh giới hạn không cho phép phát video này tại địa chỉ IP / quốc gia của bạn. Vui lòng bật VPN hoặc đổi vị trí mạng sang quốc gia khác để phân tích.".to_string();
+    }
+    if lower.contains("confirm your age") {
+        return "Video giới hạn độ tuổi. Hãy đăng nhập YouTube trên Firefox rồi chọn Cookies: Firefox và thử lại.".to_string();
+    }
+
+    // Video deleted / removed / private / unavailable
     if lower.contains("video unavailable")
         || lower.contains("this video is unavailable")
         || lower.contains("this video has been removed")
@@ -175,35 +198,16 @@ fn format_ytdlp_error(raw_err: &str) -> String {
         return "Video không khả dụng (Video này không tồn tại, đã bị chủ kênh xóa, bị ẩn hoặc đang đặt ở chế độ Riêng tư trên YouTube).".to_string();
     }
 
-    // 2. Region / Geo-restricted video (uploader blocked country)
-    if lower.contains("the uploader has not made this video available in your country")
-        || lower.contains("not made this video available in your country")
-        || lower.contains("not available in your country")
-        || lower.contains("available in your country")
-    {
-        return "Video bị chặn khu vực địa lý: Chủ sở hữu kênh giới hạn không cho phép phát video này tại địa chỉ IP / quốc gia của bạn. Vui lòng bật VPN hoặc đổi vị trí mạng sang quốc gia khác để phân tích.".to_string();
-    }
-
-    // 3. Bot verification / Sign in challenge
-    if is_bot_challenge_error(raw_err) {
-        return "YouTube kích hoạt lớp bảo vệ bot (Bot verification). App đã tự động chuyển luồng di động/TV nhưng máy chủ vẫn từ chối. Vui lòng thử lại sau ít phút hoặc dùng VPN.".to_string();
-    }
-
-    // 4. Cookie extraction / decryption failure on Windows
+    // Cookie extraction / decryption failure on Windows
     if is_cookie_extraction_error(raw_err) {
-        return "Không thể trích xuất Cookie từ trình duyệt đã chọn (trình duyệt chưa cài đặt hoặc file cookie đang bị khóa do trình duyệt đang mở). App đã tự động chuyển sang chế độ không dùng Cookie.".to_string();
-    }
-
-    // 5. Rate limiting / HTTP 429
-    if lower.contains("429") || lower.contains("too many requests") {
-        return "YouTube đang tạm thời giới hạn tần suất yêu cầu (HTTP 429: Too Many Requests). Vui lòng thử lại sau ít phút.".to_string();
+        return "Không đọc được Cookie từ trình duyệt đã chọn. Chrome, Edge và Brave trên Windows mã hóa cookie nên thường không đọc được; hãy dùng Firefox hoặc chọn 'Không dùng cookies'.".to_string();
     }
 
     if lower.contains("requested format is not available") {
         return "YouTube không cung cấp luồng phát cho video này. Hãy kiểm tra video có xem được trong trình duyệt, rồi thử chọn Cookies từ trình duyệt đó và phân tích lại.".to_string();
     }
 
-    // 6. Channel or Playlist not found
+    // Channel or Playlist not found
     if lower.contains("not found")
         || lower.contains("unable to extract channel")
         || lower.contains("does not exist")
@@ -211,12 +215,12 @@ fn format_ytdlp_error(raw_err: &str) -> String {
         return "Không tìm thấy dữ liệu. Kênh hoặc Danh sách phát này không tồn tại hoặc đã bị đổi tên/xóa.".to_string();
     }
 
-    // 7. Invalid URL / ID
+    // Invalid URL / ID
     if lower.contains("incomplete youtube id") || lower.contains("does not look like a valid") {
         return "Đường dẫn không hợp lệ. Vui lòng kiểm tra lại link YouTube đã nhập.".to_string();
     }
 
-    // 8. Network connection error
+    // Network connection error
     if lower.contains("temporary failure in name resolution")
         || lower.contains("network is unreachable")
         || lower.contains("connection refused")
@@ -241,44 +245,42 @@ fn format_ytdlp_error(raw_err: &str) -> String {
     }
 }
 
+/// Client bổ sung khi client mặc định bị chặn; "default" giữ nguyên lựa chọn của yt-dlp.
+const FALLBACK_CLIENTS: &str = "youtube:player_client=default,web_embedded,android_vr";
+
 fn build_analyze_command(
     url: &str,
     is_playlist_or_channel: bool,
     cookies_browser: Option<&str>,
-    player_clients: Option<&str>,
+    metadata_fallback: bool,
 ) -> Command {
-    let mut cmd = Command::new(get_tool_path("yt-dlp"));
-    cmd.arg("--dump-single-json").arg("--no-warnings");
+    let mut cmd = ytdlp_command(cookies_browser);
+    cmd.args(["--dump-single-json", "--no-warnings"]);
 
-    let clients = player_clients.unwrap_or("");
-    if !clients.is_empty() {
-        cmd.arg("--extractor-args")
-            .arg(format!("youtube:player_client={}", clients));
-    }
-
-    if let Some(ffdir) = get_ffmpeg_dir() {
-        cmd.arg("--ffmpeg-location").arg(&ffdir);
+    if metadata_fallback {
+        cmd.args(["--extractor-args", FALLBACK_CLIENTS, "--ignore-no-formats-error"]);
     }
 
     if is_playlist_or_channel {
         cmd.arg("--flat-playlist");
     } else {
-        cmd.arg("--skip-download").arg("--no-playlist");
-    }
-
-    if let Some(browser) = cookies_browser {
-        let b = browser.trim();
-        if !b.is_empty() && b != "none" {
-            cmd.arg("--cookies-from-browser").arg(b);
-        }
+        cmd.args(["--skip-download", "--no-playlist"]);
     }
 
     cmd.arg("--").arg(url);
-
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
     cmd
+}
+
+/// Chạy yt-dlp và đọc JSON từ stdout; khi lỗi trả về stderr nguyên bản.
+fn run_json(mut cmd: Command) -> Result<serde_json::Value, String> {
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Không thể khởi chạy yt-dlp: {}", e))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Lỗi khi phân giải dữ liệu JSON từ yt-dlp: {}", e))
 }
 
 #[tauri::command]
@@ -299,90 +301,46 @@ async fn analyze_url(
             || trimmed_url.contains("/playlist")
             || trimmed_url.contains("/user/"));
 
-    let browser_choice = cookies_browser
-        .as_deref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && *s != "none");
+    let mut browser = selected_browser(cookies_browser.as_deref());
+    let mut result = run_json(build_analyze_command(
+        trimmed_url,
+        is_playlist_or_channel,
+        browser,
+        false,
+    ));
 
-    // Let yt-dlp choose its current default clients; forced clients can hide available formats.
-    let mut cmd = build_analyze_command(trimmed_url, is_playlist_or_channel, browser_choice, None);
-
-    let output = match cmd.output() {
-        Ok(out) => out,
-        Err(e) => {
-            return Err(format!(
-                "Không thể khởi chạy yt-dlp: {}. Hãy chắc chắn rằng yt-dlp đã được cài đặt và thêm vào biến môi trường PATH.",
-                e
-            ));
-        }
-    };
-
-    if !output.status.success() {
-        let mut last_err = String::from_utf8_lossy(&output.stderr).to_string();
-
-        // Retry 1: Nếu người dùng chọn Cookie mà trình duyệt bị khóa hoặc chưa cài -> Bỏ Cookie và thử lại ngay!
-        if browser_choice.is_some() && is_cookie_extraction_error(&last_err) {
-            let mut retry_cookie_cmd =
-                build_analyze_command(trimmed_url, is_playlist_or_channel, None, None);
-            if let Ok(retry_out) = retry_cookie_cmd.output() {
-                if retry_out.status.success() {
-                    let stdout_str = String::from_utf8_lossy(&retry_out.stdout);
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout_str) {
-                        return Ok(json);
-                    }
-                } else {
-                    last_err = String::from_utf8_lossy(&retry_out.stderr).to_string();
-                }
-            }
-        }
-
-        // Retry 2: Nếu gặp thử thách bot "Sign in to confirm you're not a bot" -> Ép dùng thuần mweb,tv_embedded không dùng client web desktop
-        if is_bot_challenge_error(&last_err) {
-            let mut bot_retry_cmd = build_analyze_command(
-                trimmed_url,
-                is_playlist_or_channel,
-                None, // Luồng bot bypass không kèm cookie để tránh bị dính fingerprint desktop
-                Some("mweb,tv_embedded"),
-            );
-            if let Ok(retry_out) = bot_retry_cmd.output() {
-                if retry_out.status.success() {
-                    let stdout_str = String::from_utf8_lossy(&retry_out.stdout);
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout_str) {
-                        return Ok(json);
-                    }
-                } else {
-                    last_err = String::from_utf8_lossy(&retry_out.stderr).to_string();
-                }
-            }
-        }
-
-        if !is_playlist_or_channel && last_err.contains("Requested format is not available") {
-            let mut alternate_client_cmd = build_analyze_command(
-                trimmed_url,
-                false,
-                browser_choice,
-                Some("mweb,tv_embedded,web"),
-            );
-            if let Ok(retry_out) = alternate_client_cmd.output() {
-                if retry_out.status.success() {
-                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&retry_out.stdout)
-                    {
-                        return Ok(json);
-                    }
-                } else {
-                    last_err = String::from_utf8_lossy(&retry_out.stderr).to_string();
-                }
-            }
-        }
-
-        return Err(format_ytdlp_error(&last_err));
+    // Không đọc được cookie của trình duyệt -> thử lại không dùng cookie.
+    if browser.is_some() && matches!(&result, Err(e) if is_cookie_extraction_error(e)) {
+        browser = None;
+        result = run_json(build_analyze_command(
+            trimmed_url,
+            is_playlist_or_channel,
+            browser,
+            false,
+        ));
     }
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
-    match serde_json::from_str::<serde_json::Value>(&stdout_str) {
-        Ok(json) => Ok(json),
-        Err(e) => Err(format!("Lỗi khi phân giải dữ liệu JSON từ yt-dlp: {}", e)),
+    // Luồng phát bị chặn -> thử thêm client khác, và chấp nhận kết quả chỉ có metadata.
+    if matches!(&result, Err(e) if is_playback_blocked_error(e)) {
+        let fallback = run_json(build_analyze_command(
+            trimmed_url,
+            is_playlist_or_channel,
+            browser,
+            true,
+        ));
+        if let Ok(json) = fallback {
+            if has_useful_metadata(&json) {
+                return Ok(json);
+            }
+        }
     }
+
+    result.map_err(|e| format_ytdlp_error(&e))
+}
+
+/// Khi bị chặn hoàn toàn, yt-dlp chỉ trả về tiêu đề giả "youtube video #ID".
+fn has_useful_metadata(json: &serde_json::Value) -> bool {
+    !json["channel"].is_null() || !json["view_count"].is_null() || json["entries"].is_array()
 }
 
 #[tauri::command]
@@ -493,7 +451,7 @@ async fn download_all_thumbnails(
             let temporary_path = filepath.with_extension("jpg.part");
 
             // Download using curl (built-in on Windows 10+)
-            let mut cmd = Command::new("curl");
+            let mut cmd = hidden_command("curl");
             cmd.args([
                 "--fail",
                 "--location",
@@ -509,8 +467,6 @@ async fn download_all_thumbnails(
                 &temporary_path.to_string_lossy(),
                 &url,
             ]);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
 
             if let Ok(output) = cmd.output() {
                 if output.status.success()
@@ -583,22 +539,16 @@ async fn download_all_subtitles(
 ) -> Result<SubtitleBatchResult, String> {
     let safe_channel = sanitize_filename(&channel_name);
     let target_dir = std::path::Path::new(&folder).join(format!("{} - SRT", safe_channel));
-    std::fs::create_dir_all(&target_dir).map_err(|e| format!("Lỗi tạo thư mục SRT: {}", e))?;
-
     let regular_videos: Vec<&serde_json::Value> = videos
         .iter()
         .filter(|video| is_regular_video_for_subtitles(video))
         .collect();
     let total = regular_videos.len();
     if total == 0 {
-        return Ok(SubtitleBatchResult {
-            folder: target_dir.to_string_lossy().to_string(),
-            processed: 0,
-            downloaded: 0,
-            skipped: videos.len() as u32,
-            failed: 0,
-        });
+        return Err("Không có video thường nào để xuất SRT (đã bỏ qua livestream/short).".to_string());
     }
+    let skipped = (videos.len() - total) as u32;
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("Lỗi tạo thư mục SRT: {}", e))?;
 
     let mut downloaded: u32 = 0;
     let mut failed: u32 = 0;
@@ -619,35 +569,24 @@ async fn download_all_subtitles(
             .to_string();
         let file_prefix = format!("{:03} - {} - {}.", idx + 1, safe_title, id);
 
-        let mut cmd = Command::new(get_tool_path("yt-dlp"));
-        cmd.arg("--skip-download")
-            .arg("--write-sub")
-            .arg("--write-auto-sub")
-            .arg("--sub-format")
-            .arg("srt")
-            .arg("--sub-lang")
-            .arg("vi,en")
-            .arg("--convert-subs")
-            .arg("srt")
-            .arg("--no-playlist")
-            .arg("-o")
-            .arg(&output_template);
-
-        if let Some(ffdir) = get_ffmpeg_dir() {
-            cmd.arg("--ffmpeg-location").arg(&ffdir);
-        }
-
-        if let Some(browser) = cookies_browser.as_ref() {
-            let b = browser.trim();
-            if !b.is_empty() && b != "none" {
-                cmd.arg("--cookies-from-browser").arg(b);
-            }
-        }
-
-        cmd.arg("--").arg(&url);
-
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut cmd = ytdlp_command(cookies_browser.as_deref());
+        cmd.args([
+            "--skip-download",
+            "--ignore-no-formats-error",
+            "--write-sub",
+            "--write-auto-sub",
+            "--sub-format",
+            "srt",
+            "--sub-lang",
+            "vi,en",
+            "--convert-subs",
+            "srt",
+            "--no-playlist",
+            "-o",
+            &output_template,
+            "--",
+            &url,
+        ]);
 
         match cmd.output() {
             Ok(output) => {
@@ -669,7 +608,6 @@ async fn download_all_subtitles(
         }
 
         let current = idx + 1;
-        let skipped = videos.len().saturating_sub(total) as u32;
         let _ = app.emit(
             "subtitle-progress",
             serde_json::json!({
@@ -687,7 +625,7 @@ async fn download_all_subtitles(
         folder: target_dir.to_string_lossy().to_string(),
         processed: total,
         downloaded,
-        skipped: videos.len().saturating_sub(total) as u32,
+        skipped,
         failed,
     })
 }
@@ -705,7 +643,7 @@ pub struct ChannelAuditOptions {
     pub cookies_browser: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug)]
 pub struct ChannelAuditResult {
     pub folder: String,
     pub csv_file: String,
@@ -720,7 +658,31 @@ pub struct ChannelAuditResult {
     pub total_comments: u64,
     pub channel_title: String,
     pub channel_subscribers: String,
-    pub sample_videos: Vec<serde_json::Value>,
+    pub sample_videos: Vec<AuditRow>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct AuditRow {
+    pub tab: String,
+    pub id: String,
+    pub url: String,
+    pub upload_date: String,
+    pub title: String,
+    pub duration_sec: u64,
+    pub duration_formatted: String,
+    pub view_count: u64,
+    pub like_count: u64,
+    pub comment_count: u64,
+    pub categories: String,
+    pub tags: String,
+    pub chapter_count: usize,
+    pub live_status: String,
+    pub age_limit: i64,
+    pub availability: String,
+    pub has_auto_subs: bool,
+    pub thumbnail_file: String,
+    pub top_comments: String,
+    pub description: String,
 }
 
 fn clean_channel_base_url(raw: &str) -> String {
@@ -834,9 +796,8 @@ fn cancel_channel_audit() -> Result<(), String> {
         if let Some(pid) = *guard {
             #[cfg(target_os = "windows")]
             {
-                let _ = Command::new("taskkill")
+                let _ = hidden_command("taskkill")
                     .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .creation_flags(CREATE_NO_WINDOW)
                     .output();
             }
             #[cfg(not(target_os = "windows"))]
@@ -877,20 +838,9 @@ async fn start_channel_audit(
             }),
         );
 
-        let mut info_cmd = Command::new(get_tool_path("yt-dlp"));
-        info_cmd.args(["-J", "--flat-playlist", "--playlist-end", "1", "--no-warnings"]);
-        if let Some(ffdir) = get_ffmpeg_dir() {
-            info_cmd.arg("--ffmpeg-location").arg(&ffdir);
-        }
-        if let Some(ref browser) = options.cookies_browser {
-            let b = browser.trim();
-            if !b.is_empty() && b != "none" {
-                info_cmd.arg("--cookies-from-browser").arg(b);
-            }
-        }
-        info_cmd.arg(format!("{}/videos", base_url.trim_end_matches('/')));
-        #[cfg(target_os = "windows")]
-        info_cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut info_cmd = ytdlp_command(options.cookies_browser.as_deref());
+        info_cmd.args(["-J", "--flat-playlist", "--playlist-end", "1", "--no-warnings", "--"]);
+        info_cmd.arg(format!("{}/videos", base_url));
 
         let info_output = info_cmd.output().map_err(|e| format!("Không thể chạy yt-dlp lấy thông tin kênh: {}", e))?;
         let info_stdout = String::from_utf8_lossy(&info_output.stdout);
@@ -934,6 +884,7 @@ async fn start_channel_audit(
         );
 
         let tab_count = selected_tabs.len();
+        let mut last_error = None;
         for (tab_idx, tab) in selected_tabs.iter().enumerate() {
             if AUDIT_CANCELLED.load(Ordering::SeqCst) {
                 return Err("Quá trình quét kênh đã bị người dùng hủy bỏ.".to_string());
@@ -942,7 +893,7 @@ async fn start_channel_audit(
             let tab_dir = target_dir.join(tab);
             std::fs::create_dir_all(&tab_dir).map_err(|e| format!("Lỗi tạo thư mục tab {}: {}", tab, e))?;
 
-            let tab_url = format!("{}/{}", base_url.trim_end_matches('/'), tab);
+            let tab_url = format!("{}/{}", base_url, tab);
 
             let tab_percent_base = 10 + (tab_idx * 75 / tab_count);
             let _ = app.emit(
@@ -955,15 +906,14 @@ async fn start_channel_audit(
                 }),
             );
 
-            let mut cmd = Command::new(get_tool_path("yt-dlp"));
-            cmd.arg("--skip-download")
-                .arg("--write-info-json")
-                .arg("--no-overwrites")
-                .arg("--no-warnings");
-
-            if let Some(ffdir) = get_ffmpeg_dir() {
-                cmd.arg("--ffmpeg-location").arg(&ffdir);
-            }
+            let mut cmd = ytdlp_command(options.cookies_browser.as_deref());
+            cmd.args([
+                "--skip-download",
+                "--write-info-json",
+                "--no-overwrites",
+                "--no-warnings",
+                "--ignore-no-formats-error",
+            ]);
 
             if options.anti_bot_delay {
                 cmd.arg("--sleep-interval").arg("1").arg("--max-sleep-interval").arg("3");
@@ -994,19 +944,10 @@ async fn start_channel_audit(
                     .arg("youtube:max_comments=100,100,0,0;comment_sort=top");
             }
 
-            if let Some(ref browser) = options.cookies_browser {
-                let b = browser.trim();
-                if !b.is_empty() && b != "none" {
-                    cmd.arg("--cookies-from-browser").arg(b);
-                }
-            }
-
             cmd.arg("--").arg(&tab_url);
 
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
 
             let mut child = cmd.spawn().map_err(|e| format!("Lỗi khởi chạy yt-dlp cho tab {}: {}", tab, e))?;
 
@@ -1018,7 +959,6 @@ async fn start_channel_audit(
             let stderr_reader = std::thread::spawn(move || {
                 let mut output = String::new();
                 if let Some(stream) = stderr {
-                    use std::io::Read;
                     let _ = BufReader::new(stream).read_to_string(&mut output);
                 }
                 output
@@ -1053,8 +993,10 @@ async fn start_channel_audit(
             if let Ok(mut guard) = AUDIT_PID.lock() {
                 *guard = None;
             }
-            if !AUDIT_CANCELLED.load(Ordering::SeqCst) && !status.success() {
-                return Err(format!("Quét tab {} thất bại: {}", tab, format_ytdlp_error(&stderr_output)));
+            // yt-dlp báo lỗi cả khi chỉ một video hỏng hoặc kênh không có tab này:
+            // giữ phần đã quét được, chỉ thất bại nếu cuối cùng không có video nào.
+            if !status.success() {
+                last_error = Some(format!("Quét tab {} thất bại: {}", tab, format_ytdlp_error(&stderr_output)));
             }
         }
 
@@ -1071,7 +1013,7 @@ async fn start_channel_audit(
             }),
         );
 
-        let mut all_rows: Vec<serde_json::Value> = Vec::new();
+        let mut all_rows: Vec<AuditRow> = Vec::new();
         let mut videos_count = 0;
         let mut shorts_count = 0;
         let mut streams_count = 0;
@@ -1171,29 +1113,28 @@ async fn start_channel_audit(
 
                                 let description = d["description"].as_str().unwrap_or("").replace('\r', " ").replace('\n', " ");
 
-                                all_rows.push(serde_json::json!({
-                                    "tab": tab,
-                                    "id": id,
-                                    "url": url,
-                                    "upload_date": formatted_date,
-                                    "raw_date": raw_date,
-                                    "title": title,
-                                    "duration_sec": duration,
-                                    "duration_formatted": format_duration_hms(duration),
-                                    "view_count": views,
-                                    "like_count": likes,
-                                    "comment_count": comments_cnt,
-                                    "categories": categories,
-                                    "tags": tags,
-                                    "chapter_count": chapter_count,
-                                    "live_status": live_status,
-                                    "age_limit": age_limit,
-                                    "availability": availability,
-                                    "has_auto_subs": has_subs,
-                                    "thumbnail_file": if has_thumb { thumb_file } else { String::new() },
-                                    "top_comments": top_comments_summary,
-                                    "description": description
-                                }));
+                                all_rows.push(AuditRow {
+                                    tab: tab.clone(),
+                                    id,
+                                    url,
+                                    upload_date: formatted_date,
+                                    title,
+                                    duration_sec: duration,
+                                    duration_formatted: format_duration_hms(duration),
+                                    view_count: views,
+                                    like_count: likes,
+                                    comment_count: comments_cnt,
+                                    categories,
+                                    tags,
+                                    chapter_count,
+                                    live_status,
+                                    age_limit,
+                                    availability,
+                                    has_auto_subs: has_subs,
+                                    thumbnail_file: if has_thumb { thumb_file } else { String::new() },
+                                    top_comments: top_comments_summary,
+                                    description,
+                                });
                             }
                         }
                     }
@@ -1201,11 +1142,11 @@ async fn start_channel_audit(
             }
         }
 
-        all_rows.sort_by(|a, b| {
-            let va = a["view_count"].as_u64().unwrap_or(0);
-            let vb = b["view_count"].as_u64().unwrap_or(0);
-            vb.cmp(&va)
-        });
+        if let (true, Some(err)) = (all_rows.is_empty(), last_error) {
+            return Err(err);
+        }
+
+        all_rows.sort_by_key(|r| std::cmp::Reverse(r.view_count));
 
         let total_crawled = all_rows.len();
 
@@ -1216,26 +1157,26 @@ async fn start_channel_audit(
         for r in &all_rows {
             let line = format!(
                 "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-                escape_csv_cell(r["tab"].as_str().unwrap_or("")),
-                escape_csv_cell(r["id"].as_str().unwrap_or("")),
-                escape_csv_cell(r["url"].as_str().unwrap_or("")),
-                escape_csv_cell(r["upload_date"].as_str().unwrap_or("")),
-                escape_csv_cell(r["title"].as_str().unwrap_or("")),
-                r["duration_sec"].as_u64().unwrap_or(0),
-                escape_csv_cell(r["duration_formatted"].as_str().unwrap_or("")),
-                r["view_count"].as_u64().unwrap_or(0),
-                r["like_count"].as_u64().unwrap_or(0),
-                r["comment_count"].as_u64().unwrap_or(0),
-                escape_csv_cell(r["categories"].as_str().unwrap_or("")),
-                escape_csv_cell(r["tags"].as_str().unwrap_or("")),
-                r["chapter_count"].as_u64().unwrap_or(0),
-                escape_csv_cell(r["live_status"].as_str().unwrap_or("")),
-                r["age_limit"].as_i64().unwrap_or(0),
-                escape_csv_cell(r["availability"].as_str().unwrap_or("")),
-                if r["has_auto_subs"].as_bool().unwrap_or(false) { "Có" } else { "Không" },
-                escape_csv_cell(r["thumbnail_file"].as_str().unwrap_or("")),
-                escape_csv_cell(r["top_comments"].as_str().unwrap_or("")),
-                escape_csv_cell(r["description"].as_str().unwrap_or("")),
+                escape_csv_cell(&r.tab),
+                escape_csv_cell(&r.id),
+                escape_csv_cell(&r.url),
+                escape_csv_cell(&r.upload_date),
+                escape_csv_cell(&r.title),
+                r.duration_sec,
+                escape_csv_cell(&r.duration_formatted),
+                r.view_count,
+                r.like_count,
+                r.comment_count,
+                escape_csv_cell(&r.categories),
+                escape_csv_cell(&r.tags),
+                r.chapter_count,
+                escape_csv_cell(&r.live_status),
+                r.age_limit,
+                escape_csv_cell(&r.availability),
+                if r.has_auto_subs { "Có" } else { "Không" },
+                escape_csv_cell(&r.thumbnail_file),
+                escape_csv_cell(&r.top_comments),
+                escape_csv_cell(&r.description),
             );
             csv_content.push_str(&line);
         }
@@ -1271,7 +1212,7 @@ async fn start_channel_audit(
             }),
         );
 
-        let sample_videos: Vec<serde_json::Value> = all_rows.into_iter().take(50).collect();
+        let sample_videos: Vec<AuditRow> = all_rows.into_iter().take(50).collect();
 
         Ok(ChannelAuditResult {
             folder: target_dir.to_string_lossy().to_string(),
@@ -1312,16 +1253,16 @@ async fn download_media(
         dl.join("%(title)s.%(ext)s").to_string_lossy().to_string()
     });
 
-    let mut cmd = Command::new(get_tool_path("yt-dlp"));
-    cmd.arg("--newline");
-    cmd.arg("--progress-template");
-    cmd.arg("download:PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._total_bytes_estimate_str)s");
-    cmd.arg("--no-warnings");
-    cmd.arg("--no-playlist");
-
-    if let Some(ffdir) = get_ffmpeg_dir() {
-        cmd.arg("--ffmpeg-location").arg(&ffdir);
-    }
+    let mut cmd = ytdlp_command(cookies_browser.as_deref());
+    cmd.args([
+        "--newline",
+        "--progress-template",
+        "download:PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._total_bytes_estimate_str)s",
+        "--no-warnings",
+        "--no-playlist",
+        "--extractor-args",
+        FALLBACK_CLIENTS,
+    ]);
 
     let mut out_flag_path = target_file_path.clone();
 
@@ -1359,6 +1300,7 @@ async fn download_media(
             }
             "thumbnail" => {
                 cmd.arg("--skip-download")
+                    .arg("--ignore-no-formats-error")
                     .arg("--write-thumbnail")
                     .arg("--convert-thumbnails")
                     .arg("png");
@@ -1368,6 +1310,7 @@ async fn download_media(
             }
             kind if kind.starts_with("subtitles") => {
                 cmd.arg("--skip-download")
+                    .arg("--ignore-no-formats-error")
                     .arg("--write-sub")
                     .arg("--write-auto-sub")
                     .arg("--sub-format")
@@ -1394,19 +1337,10 @@ async fn download_media(
 
     cmd.arg("-o").arg(&out_flag_path);
 
-    if let Some(browser) = cookies_browser {
-        let b = browser.trim();
-        if !b.is_empty() && b != "none" {
-            cmd.arg("--cookies-from-browser").arg(b);
-        }
-    }
-
     cmd.arg("--").arg(trimmed_url);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1422,29 +1356,26 @@ async fn download_media(
     let stderr_handle = std::thread::spawn(move || {
         let mut err_str = String::new();
         if let Some(err_stream) = stderr {
-            let reader = BufReader::new(err_stream);
-            for line in reader.lines().flatten() {
-                err_str.push_str(&line);
-                err_str.push('\n');
-            }
+            let mut bytes = Vec::new();
+            let _ = BufReader::new(err_stream).read_to_end(&mut bytes);
+            err_str = String::from_utf8_lossy(&bytes).to_string();
         }
         err_str
     });
 
-    // Initial progress event
-    let _ = app.emit(
-        "download-progress",
-        ProgressPayload {
-            percent: 0.0,
-            speed: "--".to_string(),
-            eta: "--".to_string(),
-            total: "--".to_string(),
-            status: "Bắt đầu kết nối tải tệp...".to_string(),
-            is_done: false,
-            is_error: false,
-            file_path: target_file_path.clone(),
-        },
-    );
+    let emit_progress = |percent: f32, speed: &str, eta: &str, total: &str, status: String| {
+        let _ = app.emit(
+            "download-progress",
+            ProgressPayload {
+                percent,
+                speed: speed.trim().to_string(),
+                eta: eta.trim().to_string(),
+                total: total.trim().to_string(),
+                status,
+            },
+        );
+    };
+    emit_progress(0.0, "--", "--", "--", "Bắt đầu kết nối tải tệp...".to_string());
 
     let reader = BufReader::new(stdout);
     for line in reader.lines().flatten() {
@@ -1457,54 +1388,25 @@ async fn download_media(
                 .split('|')
                 .collect();
             if parts.len() >= 4 {
-                let pct_str = parts[0].replace('%', "").trim().to_string();
-                let pct = pct_str.parse::<f32>().unwrap_or(0.0);
-                let speed = parts[1].trim().to_string();
-                let eta = parts[2].trim().to_string();
-                let total = parts[3].trim().to_string();
-
-                let _ = app.emit(
-                    "download-progress",
-                    ProgressPayload {
-                        percent: pct,
-                        speed,
-                        eta,
-                        total,
-                        status: format!("Đang tải về: {:.1}%", pct),
-                        is_done: false,
-                        is_error: false,
-                        file_path: target_file_path.clone(),
-                    },
+                let pct = parts[0]
+                    .replace('%', "")
+                    .trim()
+                    .parse::<f32>()
+                    .unwrap_or(0.0);
+                emit_progress(
+                    pct,
+                    parts[1],
+                    parts[2],
+                    parts[3],
+                    format!("Đang tải về: {:.1}%", pct),
                 );
             }
         } else if trimmed.contains("[Merger]") || trimmed.contains("Merging") {
-            let _ = app.emit(
-                "download-progress",
-                ProgressPayload {
-                    percent: 98.0,
-                    speed: "--".to_string(),
-                    eta: "--".to_string(),
-                    total: "--".to_string(),
-                    status: "Đang ghép video và âm thanh qua ffmpeg...".to_string(),
-                    is_done: false,
-                    is_error: false,
-                    file_path: target_file_path.clone(),
-                },
-            );
+            let status = "Đang ghép video và âm thanh qua ffmpeg...".to_string();
+            emit_progress(98.0, "--", "--", "--", status);
         } else if trimmed.contains("[ExtractAudio]") {
-            let _ = app.emit(
-                "download-progress",
-                ProgressPayload {
-                    percent: 98.0,
-                    speed: "--".to_string(),
-                    eta: "--".to_string(),
-                    total: "--".to_string(),
-                    status: "Đang chuyển đổi sang định dạng MP3 320kbps...".to_string(),
-                    is_done: false,
-                    is_error: false,
-                    file_path: target_file_path.clone(),
-                },
-            );
+            let status = "Đang chuyển đổi sang định dạng MP3 320kbps...".to_string();
+            emit_progress(98.0, "--", "--", "--", status);
         }
     }
 
@@ -1513,12 +1415,8 @@ async fn download_media(
         .map_err(|e| format!("Lỗi khi chờ tiến trình hoàn tất: {}", e))?;
     let err_output = stderr_handle.join().unwrap_or_default();
 
-    let resolved = resolve_actual_file_path(&target_file_path);
-    let file_exists = resolved.is_some();
-
-    if status.success() && file_exists {
-        let mut final_path = resolved.unwrap();
-
+    let resolved = resolve_actual_file_path(&target_file_path).filter(|_| status.success());
+    if let Some(mut final_path) = resolved {
         // If user specifically requested an .srt file and yt-dlp produced an .en.srt / .vi.srt file:
         // Automatically rename it to the exact target_file_path if target_file_path does not exist!
         if target_file_path.to_lowercase().ends_with(".srt")
@@ -1529,36 +1427,10 @@ async fn download_media(
             }
         }
 
-        let _ = app.emit(
-            "download-progress",
-            ProgressPayload {
-                percent: 100.0,
-                speed: "--".to_string(),
-                eta: "00:00".to_string(),
-                total: "100%".to_string(),
-                status: "Tải về hoàn tất thành công!".to_string(),
-                is_done: true,
-                is_error: false,
-                file_path: final_path.clone(),
-            },
-        );
-        Ok(format!("Đã tải thành công về: {}", final_path))
+        Ok(final_path)
     } else {
-        let _ = app.emit(
-            "download-progress",
-            ProgressPayload {
-                percent: 0.0,
-                speed: "--".to_string(),
-                eta: "--".to_string(),
-                total: "--".to_string(),
-                status: "Tải về thất bại (Không tạo được tệp)!".to_string(),
-                is_done: true,
-                is_error: true,
-                file_path: target_file_path.clone(),
-            },
-        );
-        let msg = if err_output.contains("HTTP Error 429") {
-            "YouTube giới hạn tải phụ đề (HTTP 429). Video này không có phụ đề khả dụng vào lúc này.".to_string()
+        let msg = if is_bot_challenge_error(&err_output) || is_rate_limit_error(&err_output) {
+            format_ytdlp_error(&err_output)
         } else if kind.starts_with("subtitles") {
             "Không thể tìm thấy hoặc tải phụ đề cho video này (YouTube không có phụ đề khả dụng)."
                 .to_string()
@@ -1617,10 +1489,8 @@ fn read_text_file(path: String) -> Result<String, String> {
 #[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
     if let Some(target) = resolve_actual_file_path(&path) {
-        let mut cmd = Command::new("explorer");
+        let mut cmd = hidden_command("explorer");
         cmd.arg(&target);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
 
         cmd.spawn()
             .map_err(|e| format!("Không thể mở tệp: {}", e))?;
@@ -1636,7 +1506,7 @@ fn open_file_folder(path: String) -> Result<(), String> {
     let p = std::path::Path::new(&resolved);
     let win_path = resolved.replace('/', "\\");
 
-    let mut cmd = Command::new("explorer");
+    let mut cmd = hidden_command("explorer");
     #[cfg(target_os = "windows")]
     {
         if p.exists() && p.is_file() {
@@ -1650,7 +1520,6 @@ fn open_file_folder(path: String) -> Result<(), String> {
             let win_dir = parent_dir.to_string_lossy().to_string().replace('/', "\\");
             cmd.raw_arg(format!("\"{}\"", win_dir));
         }
-        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1664,20 +1533,13 @@ fn open_file_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_file_path(path: String) -> Result<(), String> {
-    open_file_folder(path)
-}
-
-#[tauri::command]
 fn open_in_browser(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
         return Err("Chỉ cho phép mở các liên kết web http:// hoặc https:// hợp lệ.".to_string());
     }
-    let mut cmd = Command::new("explorer");
+    let mut cmd = hidden_command("explorer");
     cmd.arg(trimmed);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
 
     cmd.spawn()
         .map_err(|e| format!("Không thể mở trình duyệt: {}", e))?;
@@ -1716,14 +1578,6 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
-            }
-
             for (_label, w) in app.webview_windows() {
                 let _ = w.show();
                 let _ = w.set_focus();
@@ -1745,7 +1599,6 @@ pub fn run() {
             read_text_file,
             open_file,
             open_file_folder,
-            open_file_path,
             open_in_browser,
             check_app_update,
             apply_app_update
@@ -1773,8 +1626,34 @@ mod tests {
     }
 
     #[test]
-    fn default_analysis_client_omits_override() {
-        let cmd = build_analyze_command("https://youtu.be/4_kbT3_ofgY", false, None, Some(""));
-        assert!(!cmd.get_args().any(|arg| arg == "--extractor-args"));
+    fn only_fallback_overrides_clients() {
+        let args = |fallback| {
+            build_analyze_command("https://youtu.be/4_kbT3_ofgY", false, None, fallback)
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(!args(false).contains(&"--extractor-args".to_string()));
+        assert!(args(true).contains(&"--ignore-no-formats-error".to_string()));
+    }
+
+    #[test]
+    fn blocked_errors_are_not_reported_as_deleted_video() {
+        let bot = "ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies";
+        let limited = "ERROR: [youtube] x: Video unavailable. This content isn’t available, try again later.";
+        let deleted = "ERROR: [youtube] x: Video unavailable. This video has been removed";
+        let age = "ERROR: [youtube] x: Sign in to confirm your age.";
+        assert!(is_playback_blocked_error(bot) && is_playback_blocked_error(limited));
+        assert!(!is_playback_blocked_error(deleted) && !is_playback_blocked_error(age));
+        assert!(format_ytdlp_error(limited).contains("tạm giới hạn"));
+        assert!(format_ytdlp_error(deleted).contains("không khả dụng"));
+        assert!(format_ytdlp_error(age).contains("độ tuổi"));
+    }
+
+    #[test]
+    fn placeholder_metadata_is_rejected() {
+        let blocked = serde_json::json!({"title": "youtube video #x", "channel": null, "view_count": null});
+        assert!(!has_useful_metadata(&blocked));
+        assert!(has_useful_metadata(&serde_json::json!({"channel": "A"})));
     }
 }

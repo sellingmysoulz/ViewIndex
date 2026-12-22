@@ -11,6 +11,7 @@
 # Standalone heavy binaries (downloaded by CI in GitHub Actions)
 /src-tauri/bin/yt-dlp.exe
 /src-tauri/bin/ffmpeg.exe
+/src-tauri/bin/deno.exe
 
 # Node & logs
 node_modules/

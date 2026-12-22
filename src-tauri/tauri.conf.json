@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ViewIndex",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "identifier": "com.viewindex.app",
   "build": {
     "frontendDist": "../ui"
@@ -19,18 +19,20 @@
         "center": true,
         "resizable": true,
         "fullscreen": false,
-        "visible": true
+        "visible": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-src https://www.youtube-nocookie.com",
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI0M0FEMERFNUVGNUU3OTQKUldTVTUvVmUzdEE2SlBLN2hPdWZLWWhDRCsrZjZLa3Q5M2dmVktYdm1EckkyTmJMTkw4L2htM0QK",
       "endpoints": [
-        "https://github.com/csvt1nguyenson/ViewIndex/releases/latest/download/latest.json"
+        "https://github.com/sellingmysoulz/ViewIndex/releases/latest/download/latest.json"
       ]
     }
   },
@@ -47,7 +49,8 @@
     ],
     "resources": [
       "bin/yt-dlp.exe",
-      "bin/ffmpeg.exe"
+      "bin/ffmpeg.exe",
+      "bin/deno.exe"
     ]
   }
 }

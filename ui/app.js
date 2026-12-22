@@ -7,6 +7,8 @@ let currentChannelVideos = [];
 let channelSortField = null; // null | 'views'
 let channelSortDir = 'desc'; // 'desc' | 'asc'
 
+const FALLBACK_ICON = 'https://www.youtube.com/s/desktop/9963e639/img/favicon_144x144.png';
+
 // Tauri invoke helper
 async function callTauri(command, args = {}) {
   if (window.__TAURI__ && window.__TAURI__.core) {
@@ -51,6 +53,7 @@ const openDownloadedFolderBtn = document.getElementById('open-downloaded-folder-
 const closeDownloadBannerBtn = document.getElementById('close-download-banner-btn');
 const dlBannerSpinIcon = document.getElementById('dl-banner-spin-icon');
 let lastDownloadedFilePath = '';
+let activeDownloads = 0;
 
 const emptyState = document.getElementById('empty-state');
 const loadingState = document.getElementById('loading-state');
@@ -194,12 +197,8 @@ function initTheme() {
 
 // Navigation History Management (Back / Forward)
 function updateNavButtons() {
-  if (navBackBtn) {
-    navBackBtn.disabled = navPointer <= 0;
-  }
-  if (navForwardBtn) {
-    navForwardBtn.disabled = navPointer >= navStack.length - 1;
-  }
+  navBackBtn.disabled = navPointer <= 0;
+  navForwardBtn.disabled = navPointer >= navStack.length - 1;
 }
 
 function restoreNavState(item) {
@@ -253,7 +252,7 @@ function pushNavState(url, data, type) {
     navStack = navStack.slice(0, navPointer + 1);
   }
   navStack.push({ url, data, type });
-  if (navStack.length > 50) {
+  if (navStack.length > 10) {
     navStack.shift();
   }
   navPointer = navStack.length - 1;
@@ -262,12 +261,8 @@ function pushNavState(url, data, type) {
 
 // Event Listeners
 function initEventListeners() {
-  if (navBackBtn) {
-    navBackBtn.addEventListener('click', () => navigateBack());
-  }
-  if (navForwardBtn) {
-    navForwardBtn.addEventListener('click', () => navigateForward());
-  }
+  navBackBtn.addEventListener('click', navigateBack);
+  navForwardBtn.addEventListener('click', navigateForward);
 
   // Keyboard navigation shortcuts
   window.addEventListener('keydown', (e) => {
@@ -389,12 +384,31 @@ function initEventListeners() {
     }
   });
 
-  // Listen to Tauri real-time download progress events
-  if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
-    window.__TAURI__.event.listen('download-progress', (event) => {
-      updateDownloadProgress(event.payload);
-    });
-  }
+  // Real-time progress events from the Rust backend
+  const listen = window.__TAURI__?.event?.listen ?? (() => {});
+  listen('download-progress', (event) => updateDownloadProgress(event.payload));
+  listen('thumbnail-progress', ({ payload: d }) => {
+    setBulkProgress('thumb-dl', d, `${d.current}/${d.total}`);
+  });
+  listen('subtitle-progress', ({ payload: d }) => {
+    setBulkProgress('srt-dl', d, `${d.current}/${d.total} | SRT: ${d.downloaded} | Bỏ qua: ${d.skipped}`);
+  });
+  listen('channel-audit-progress', (event) => {
+    const p = event.payload;
+    if (!p) return;
+    if (p.percent !== undefined) {
+      auditProgressBar.style.width = `${p.percent}%`;
+      auditProgressPercent.textContent = `${p.percent}%`;
+    }
+    if (p.message) {
+      auditProgressStatusText.textContent = p.message;
+      auditLogSummary.textContent = p.message;
+    }
+    if (p.log) {
+      auditLogConsole.textContent += p.log + '\n';
+      auditLogConsole.scrollTop = auditLogConsole.scrollHeight;
+    }
+  });
 
   // Tab switching
   document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -460,48 +474,18 @@ function initEventListeners() {
   document.getElementById('channel-export-csv-btn').addEventListener('click', exportChannelVideosCsv);
   document.getElementById('channel-dl-srt-btn').addEventListener('click', downloadAllSubtitles);
 
-  // Sort by views
-  const thViews = document.getElementById('th-views');
-  if (thViews) {
-    thViews.addEventListener('click', toggleViewsSort);
-  }
+  document.getElementById('th-views').addEventListener('click', toggleViewsSort);
 
   // Download all thumbnails
   document.getElementById('channel-dl-thumbnails-btn').addEventListener('click', downloadAllThumbnails);
 
-  // Listen for thumbnail download progress from Rust backend
-  if (window.__TAURI__ && window.__TAURI__.event) {
-    window.__TAURI__.event.listen('thumbnail-progress', (event) => {
-      const d = event.payload;
-      const statusEl = document.getElementById('thumb-dl-status');
-      const textEl = document.getElementById('thumb-dl-text');
-      const barEl = document.getElementById('thumb-dl-bar');
-      statusEl.classList.remove('hidden');
-      textEl.textContent = `${d.current}/${d.total}`;
-      barEl.style.width = `${Math.round((d.current / d.total) * 100)}%`;
-    });
-
-    window.__TAURI__.event.listen('subtitle-progress', (event) => {
-      const d = event.payload;
-      const statusEl = document.getElementById('srt-dl-status');
-      const textEl = document.getElementById('srt-dl-text');
-      const barEl = document.getElementById('srt-dl-bar');
-      statusEl.classList.remove('hidden');
-      const total = d.total || 1;
-      textEl.textContent = `${d.current}/${d.total} | SRT: ${d.downloaded} | Bỏ qua: ${d.skipped}`;
-      barEl.style.width = `${Math.round((d.current / total) * 100)}%`;
-    });
-  }
-
   // Filter channel videos
   const filterChannelInput = document.getElementById('filter-channel-videos-input');
-  if (filterChannelInput) {
-    filterChannelInput.addEventListener('input', (e) => {
-      const q = e.target.value.toLowerCase().trim();
-      const filtered = currentChannelVideos.filter(v => (v.title || '').toLowerCase().includes(q));
-      renderChannelVideosTable(filtered);
-    });
-  }
+  filterChannelInput.addEventListener('input', (e) => {
+    const q = e.target.value.toLowerCase().trim();
+    const filtered = currentChannelVideos.filter(v => (v.title || '').toLowerCase().includes(q));
+    renderChannelVideosTable(filtered);
+  });
 
   // History modal
   historyToggleBtn.addEventListener('click', openHistoryModal);
@@ -520,98 +504,63 @@ function initEventListeners() {
   executeCompareBtn.addEventListener('click', executeComparison);
 
   // Channel Audit Modal Listeners
-  if (channelAuditNavBtn) {
-    channelAuditNavBtn.addEventListener('click', () => openAuditModal());
-  }
-  if (channelAuditBtn) {
-    channelAuditBtn.addEventListener('click', () => {
-      let channelLink = '';
-      if (currentData) {
-        channelLink = currentData.channel_url || currentData.webpage_url || currentData.uploader_url || '';
+  channelAuditNavBtn.addEventListener('click', () => openAuditModal());
+  channelAuditBtn.addEventListener('click', () => {
+    let channelLink = '';
+    if (currentData) {
+      channelLink = currentData.channel_url || currentData.webpage_url || currentData.uploader_url || '';
+    }
+    openAuditModal(channelLink);
+  });
+  closeAuditBtn.addEventListener('click', closeAuditModal);
+  auditModalBackdrop.addEventListener('click', closeAuditModal);
+  auditPasteBtn.addEventListener('click', async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        auditChannelUrl.value = text.trim();
+        showToast("Đã dán từ bộ nhớ tạm!");
       }
-      openAuditModal(channelLink);
-    });
-  }
-  if (closeAuditBtn) {
-    closeAuditBtn.addEventListener('click', closeAuditModal);
-  }
-  if (auditModalBackdrop) {
-    auditModalBackdrop.addEventListener('click', closeAuditModal);
-  }
-  if (auditPasteBtn) {
-    auditPasteBtn.addEventListener('click', async () => {
-      try {
-        const text = await navigator.clipboard.readText();
-        if (text) {
-          auditChannelUrl.value = text.trim();
-          showToast("Đã dán từ bộ nhớ tạm!");
-        }
-      } catch (e) {
-        showToast("Không thể đọc bộ nhớ tạm", true);
+    } catch (e) {
+      showToast("Không thể đọc bộ nhớ tạm", true);
+    }
+  });
+  auditChooseFolderBtn.addEventListener('click', async () => {
+    try {
+      const folder = await callTauri('select_folder');
+      if (folder) {
+        auditFolderInput.value = folder;
       }
-    });
-  }
-  if (auditChooseFolderBtn) {
-    auditChooseFolderBtn.addEventListener('click', async () => {
-      try {
-        const folder = await callTauri('select_folder');
-        if (folder) {
-          auditFolderInput.value = folder;
-        }
-      } catch (e) {
-        console.error(e);
-      }
-    });
-  }
-  if (auditToggleLogBtn) {
-    auditToggleLogBtn.addEventListener('click', () => {
-      auditLogConsole.classList.toggle('hidden');
-      auditToggleLogBtn.textContent = auditLogConsole.classList.contains('hidden') ? 'Xem chi tiết log ▼' : 'Thu gọn log ▲';
-    });
-  }
-  if (startAuditBtn) {
-    startAuditBtn.addEventListener('click', startChannelAuditExecution);
-  }
-  if (cancelAuditBtn) {
-    cancelAuditBtn.addEventListener('click', cancelChannelAuditExecution);
-  }
-  if (auditOpenFolderBtn) {
-    auditOpenFolderBtn.addEventListener('click', () => {
-      if (currentAuditResult && currentAuditResult.folder) {
-        callTauri('open_file_folder', { path: currentAuditResult.folder }).catch(() => {});
-      }
-    });
-  }
-  if (auditOpenCsvBtn) {
-    auditOpenCsvBtn.addEventListener('click', () => {
-      if (currentAuditResult && currentAuditResult.csv_file) {
-        callTauri('open_file', { path: currentAuditResult.csv_file }).catch(() => {});
-      }
-    });
-  }
-  if (auditCopyAiBtn) {
-    auditCopyAiBtn.addEventListener('click', copyAiTranscripts);
-  }
+    } catch (e) {
+      console.error(e);
+    }
+  });
+  auditToggleLogBtn.addEventListener('click', () => {
+    auditLogConsole.classList.toggle('hidden');
+    auditToggleLogBtn.textContent = auditLogConsole.classList.contains('hidden') ? 'Xem chi tiết log ▼' : 'Thu gọn log ▲';
+  });
+  startAuditBtn.addEventListener('click', startChannelAuditExecution);
+  cancelAuditBtn.addEventListener('click', cancelChannelAuditExecution);
+  auditOpenFolderBtn.addEventListener('click', () => {
+    if (currentAuditResult && currentAuditResult.folder) {
+      callTauri('open_file_folder', { path: currentAuditResult.folder }).catch(() => {});
+    }
+  });
+  auditOpenCsvBtn.addEventListener('click', () => {
+    if (currentAuditResult && currentAuditResult.csv_file) {
+      callTauri('open_file', { path: currentAuditResult.csv_file }).catch(() => {});
+    }
+  });
+  auditCopyAiBtn.addEventListener('click', copyAiTranscripts);
 
-  // Listen for channel-audit-progress from Rust backend
-  if (window.__TAURI__ && window.__TAURI__.event) {
-    window.__TAURI__.event.listen('channel-audit-progress', (event) => {
-      const p = event.payload;
-      if (!p) return;
-      if (p.percent !== undefined) {
-        auditProgressBar.style.width = `${p.percent}%`;
-        auditProgressPercent.textContent = `${p.percent}%`;
-      }
-      if (p.message) {
-        auditProgressStatusText.textContent = p.message;
-        auditLogSummary.textContent = p.message;
-      }
-      if (p.log) {
-        auditLogConsole.textContent += p.log + '\n';
-        auditLogConsole.scrollTop = auditLogConsole.scrollHeight;
-      }
-    });
-  }
+  // Swap broken images once ('error' does not bubble, so listen in the capture phase)
+  document.addEventListener('error', (e) => {
+    const fallback = e.target.dataset?.fallback;
+    if (fallback) {
+      delete e.target.dataset.fallback;
+      e.target.src = fallback;
+    }
+  }, true);
 
   // Dynamic copy field buttons
   document.addEventListener('click', (e) => {
@@ -643,7 +592,7 @@ function initDragAndDrop() {
     e.preventDefault();
     dragOverlay.classList.add('hidden');
     const text = e.dataTransfer.getData('text/plain');
-    if (text && text.includes('youtube.com')) {
+    if (text.includes('youtube.com') || text.includes('youtu.be')) {
       urlInput.value = text.trim();
       clearBtn.classList.remove('hidden');
       triggerAnalysis();
@@ -684,6 +633,9 @@ async function triggerAnalysis(overrideUrl = null) {
       pushNavState(url, data, 'channel');
     } else {
       renderSingleVideoData(data);
+      if (!data.formats?.length) {
+        showToast("YouTube chặn luồng phát: chỉ hiển thị được thông tin video, chưa tải về được.", true);
+      }
       saveToHistory(data, 'video', url);
       pushNavState(url, data, 'video');
     }
@@ -882,7 +834,7 @@ function renderChannelData(data) {
   });
 
   if (!avatarUrl && thumbs.length > 0) avatarUrl = thumbs[thumbs.length - 1].url;
-  avatarImg.src = avatarUrl || 'https://www.youtube.com/s/desktop/9963e639/img/favicon_144x144.png';
+  avatarImg.src = avatarUrl || FALLBACK_ICON;
 
   if (bannerUrl) {
     bannerImg.src = bannerUrl;
@@ -935,19 +887,6 @@ function escapeHtml(str) {
     .replace(/'/g, '&#039;');
 }
 
-function getRegularChannelVideos() {
-  return (currentChannelVideos || []).filter(v => {
-    const duration = Number(v.duration || 0);
-    const title = (v.title || '').toLowerCase();
-    const url = (v.url || v.webpage_url || '').toLowerCase();
-    const liveStatus = (v.live_status || '').toLowerCase();
-    const wasLive = Boolean(v.was_live);
-    const isLive = wasLive || ['is_live', 'is_upcoming', 'post_live'].includes(liveStatus) || url.includes('/live/') || title.includes('[live]');
-    const isShort = url.includes('/shorts/') || title.includes('#shorts');
-    return v.id && duration > 0 && !isLive && !isShort;
-  });
-}
-
 function renderChannelVideosTable(videos) {
   const tbody = document.getElementById('channel-videos-tbody');
   tbody.innerHTML = '';
@@ -966,15 +905,11 @@ function renderChannelVideosTable(videos) {
       const vb = b.view_count || 0;
       return channelSortDir === 'desc' ? vb - va : va - vb;
     });
-    if (thViews) {
-      thViews.classList.add('active');
-      thViews.querySelector('.sort-icon').textContent = channelSortDir === 'desc' ? '▼' : '▲';
-    }
+    thViews.classList.add('active');
+    thViews.querySelector('.sort-icon').textContent = channelSortDir === 'desc' ? '▼' : '▲';
   } else {
-    if (thViews) {
-      thViews.classList.remove('active');
-      thViews.querySelector('.sort-icon').textContent = '▲▼';
-    }
+    thViews.classList.remove('active');
+    thViews.querySelector('.sort-icon').textContent = '▲▼';
   }
 
   displayVideos.forEach((v, idx) => {
@@ -997,19 +932,21 @@ function renderChannelVideosTable(videos) {
     tr.innerHTML = `
       <td>${idx + 1}</td>
       <td>
-        <img src="${thumb}" style="width: 72px; aspect-ratio: 16/9; object-fit: cover; border-radius: 4px;" loading="lazy" alt="thumb" onerror="this.src='https://i.ytimg.com/vi/${v.id}/hqdefault.jpg'" />
+        <img src="${escapeHtml(thumb)}" data-fallback="https://i.ytimg.com/vi/${escapeHtml(v.id)}/hqdefault.jpg" style="width: 72px; aspect-ratio: 16/9; object-fit: cover; border-radius: 4px;" loading="lazy" alt="thumb" />
       </td>
       <td><strong>${safeTitle}</strong></td>
       <td><span class="code-text">${dur}</span></td>
       <td><span class="view-count-cell">${viewsText}</span></td>
-      <td><span class="code-text">${v.id || '--'}</span></td>
+      <td><span class="code-text">${escapeHtml(v.id) || '--'}</span></td>
       <td>
         <div style="display: flex; gap: 6px;">
-          <button class="btn-primary btn-sm" onclick="triggerAnalysis('${videoUrl}')">🔍 Phân tích sâu</button>
-          <button class="btn-secondary btn-sm" onclick="openUrl('${videoUrl}')">🔗 Xem</button>
+          <button class="btn-primary btn-sm" data-act="analyze">🔍 Phân tích sâu</button>
+          <button class="btn-secondary btn-sm" data-act="open">🔗 Xem</button>
         </div>
       </td>
     `;
+    tr.querySelector('[data-act="analyze"]').onclick = () => triggerAnalysis(videoUrl);
+    tr.querySelector('[data-act="open"]').onclick = () => openUrl(videoUrl);
     tbody.appendChild(tr);
   });
 }
@@ -1028,133 +965,81 @@ function toggleViewsSort() {
   renderChannelVideosTable(currentChannelVideos);
 }
 
-// Download all thumbnails for channel videos
-async function downloadAllThumbnails() {
-  if (!currentChannelVideos || currentChannelVideos.length === 0) {
-    showToast("Không có video nào để tải thumbnail!", true);
+function setBulkProgress(prefix, { current, total }, text) {
+  document.getElementById(`${prefix}-status`).classList.remove('hidden');
+  document.getElementById(`${prefix}-text`).textContent = text;
+  document.getElementById(`${prefix}-bar`).style.width = `${Math.round((current / (total || 1)) * 100)}%`;
+}
+
+// Shared flow for the channel-wide downloads: pick folder, run, show progress, open folder.
+async function runBulkDownload({ command, prefix, btnId, busyLabel, args, summarize }) {
+  if (currentChannelVideos.length === 0) {
+    showToast("Không có video nào để tải!", true);
     return;
   }
 
+  const btn = document.getElementById(btnId);
+  const idleLabel = btn.textContent;
+  const statusEl = document.getElementById(`${prefix}-status`);
   try {
-    // Ask user to select folder
     const folder = await callTauri('select_folder');
     if (!folder) return;
 
-    const channelName = sanitizeFilename(
-      currentData?.title || currentData?.channel || 'YouTube_Channel'
-    );
-
-    const btn = document.getElementById('channel-dl-thumbnails-btn');
     btn.disabled = true;
-    btn.textContent = '⏳ Đang tải...';
+    btn.textContent = busyLabel;
+    setBulkProgress(prefix, { current: 0, total: 1 }, 'Đang bắt đầu...');
 
-    const statusEl = document.getElementById('thumb-dl-status');
-    const textEl = document.getElementById('thumb-dl-text');
-    const barEl = document.getElementById('thumb-dl-bar');
-    statusEl.classList.remove('hidden');
-    textEl.textContent = `0/${currentChannelVideos.length}`;
-    barEl.style.width = '0%';
-
-    // Prepare video list for Rust backend
-    const videoList = currentChannelVideos.map(v => ({
-      id: v.id || '',
-      title: v.title || 'video'
-    }));
-
-    const result = await callTauri('download_all_thumbnails', {
-      folder: folder,
-      channelName: channelName,
-      videos: videoList
+    const result = await callTauri(command, {
+      folder,
+      channelName: currentData?.title || currentData?.channel || 'YouTube_Channel',
+      ...args
     });
 
-    btn.disabled = false;
-    btn.textContent = '📥 Tải tất cả Thumbnail HD';
-    barEl.style.width = '100%';
-    textEl.textContent = `${result.downloaded}/${result.total} ảnh HD | Không tải được: ${result.failed}`;
-
-    showToast(`Đã tải ${result.downloaded} ảnh maxresdefault HD. Không tải được: ${result.failed} (không có ảnh HD hoặc lỗi tải).`, result.failed > 0);
-
-    // After 3 seconds hide progress and offer to open folder
-    setTimeout(() => {
-      statusEl.classList.add('hidden');
-    }, 4000);
-
-    // Open the folder
-    if (result.folder) {
-      callTauri('open_file_folder', { path: result.folder + '\\dummy.jpg' }).catch(() => {});
-    }
+    const summary = summarize(result);
+    setBulkProgress(prefix, { current: 1, total: 1 }, summary);
+    showToast(summary, result.failed > 0);
+    setTimeout(() => statusEl.classList.add('hidden'), 5000);
+    callTauri('open_file_folder', { path: result.folder }).catch(() => {});
   } catch (err) {
-    const btn = document.getElementById('channel-dl-thumbnails-btn');
+    statusEl.classList.add('hidden');
+    showToast("Lỗi tải: " + err, true);
+  } finally {
     btn.disabled = false;
-    btn.textContent = '📥 Tải tất cả Thumbnail HD';
-    document.getElementById('thumb-dl-status').classList.add('hidden');
-    showToast("Lỗi tải thumbnail: " + err, true);
+    btn.textContent = idleLabel;
   }
 }
 
-// Download SRT subtitles for regular channel videos only, excluding livestreams and shorts.
-async function downloadAllSubtitles() {
-  const regularVideos = getRegularChannelVideos();
-  if (regularVideos.length === 0) {
-    showToast("Không có video thường nào để xuất SRT (đã bỏ qua livestream/short).", true);
-    return;
-  }
+function downloadAllThumbnails() {
+  return runBulkDownload({
+    command: 'download_all_thumbnails',
+    prefix: 'thumb-dl',
+    btnId: 'channel-dl-thumbnails-btn',
+    busyLabel: '⏳ Đang tải...',
+    args: { videos: currentChannelVideos.map(v => ({ id: v.id, title: v.title || 'video' })) },
+    summarize: r => `${r.downloaded}/${r.total} ảnh HD | Không tải được: ${r.failed}`
+  });
+}
 
-  try {
-    const folder = await callTauri('select_folder');
-    if (!folder) return;
-
-    const channelName = sanitizeFilename(
-      currentData?.title || currentData?.channel || 'YouTube_Channel'
-    );
-
-    const btn = document.getElementById('channel-dl-srt-btn');
-    btn.disabled = true;
-    btn.textContent = '⏳ Đang xuất SRT...';
-
-    const statusEl = document.getElementById('srt-dl-status');
-    const textEl = document.getElementById('srt-dl-text');
-    const barEl = document.getElementById('srt-dl-bar');
-    statusEl.classList.remove('hidden');
-    textEl.textContent = `0/${regularVideos.length}`;
-    barEl.style.width = '0%';
-
-    const videoList = regularVideos.map(v => ({
-      id: v.id || '',
-      title: v.title || 'video',
-      duration: v.duration || 0,
-      url: v.url || v.webpage_url || `https://www.youtube.com/watch?v=${v.id}`,
-      live_status: v.live_status || '',
-      was_live: Boolean(v.was_live)
-    }));
-
-    const result = await callTauri('download_all_subtitles', {
-      folder: folder,
-      channelName: channelName,
-      videos: videoList,
+// Rust skips livestreams and shorts, and reports how many.
+function downloadAllSubtitles() {
+  return runBulkDownload({
+    command: 'download_all_subtitles',
+    prefix: 'srt-dl',
+    btnId: 'channel-dl-srt-btn',
+    busyLabel: '⏳ Đang xuất SRT...',
+    args: {
+      videos: currentChannelVideos.map(v => ({
+        id: v.id,
+        title: v.title || 'video',
+        duration: v.duration || 0,
+        url: v.url || v.webpage_url || '',
+        live_status: v.live_status || '',
+        was_live: Boolean(v.was_live)
+      })),
       cookiesBrowser: cookieSelect.value !== 'none' ? cookieSelect.value : null
-    });
-
-    btn.disabled = false;
-    btn.textContent = '💬 Xuất SRT Video';
-    barEl.style.width = '100%';
-    textEl.textContent = `✅ SRT: ${result.downloaded}/${result.processed} | Bỏ qua: ${result.skipped}`;
-
-    showToast(`Đã xuất ${result.downloaded} file SRT vào: ${result.folder}`);
-    setTimeout(() => {
-      statusEl.classList.add('hidden');
-    }, 5000);
-
-    if (result.folder) {
-      callTauri('open_file_folder', { path: result.folder + '\\dummy.srt' }).catch(() => {});
-    }
-  } catch (err) {
-    const btn = document.getElementById('channel-dl-srt-btn');
-    btn.disabled = false;
-    btn.textContent = '💬 Xuất SRT Video';
-    document.getElementById('srt-dl-status').classList.add('hidden');
-    showToast("Lỗi xuất SRT: " + err, true);
-  }
+    },
+    summarize: r => `SRT: ${r.downloaded}/${r.processed} | Lỗi: ${r.failed} | Bỏ qua: ${r.skipped}`
+  });
 }
 
 // Sanitize filename for safe Windows file paths
@@ -1165,38 +1050,9 @@ function sanitizeFilename(name) {
 
 // Update Real-Time Download Progress
 function updateDownloadProgress(p) {
-  if (!p) return;
+  // A late event must not overwrite the final success/error banner.
+  if (!p || activeDownloads === 0) return;
   downloadBanner.classList.remove('hidden');
-
-  if (p.is_error) {
-    downloadBanner.className = 'banner error';
-    downloadBannerTitle.textContent = 'Lỗi khi tải tệp';
-    dlStatStatus.textContent = p.status || 'Tải về thất bại!';
-    dlBannerSpinIcon.classList.add('hidden');
-    openDownloadedFileBtn.classList.add('hidden');
-    openDownloadedFolderBtn.classList.add('hidden');
-    return;
-  }
-
-  if (p.is_done) {
-    downloadBanner.className = 'banner success';
-    downloadBannerTitle.textContent = '🎉 Tải về hoàn tất thành công!';
-    downloadProgressPct.textContent = '100%';
-    downloadProgressBar.style.width = '100%';
-    dlStatStatus.textContent = 'Hoàn thành';
-    dlStatSpeed.textContent = 'Đã xong';
-    dlStatEta.textContent = '00:00';
-    dlStatTotal.textContent = p.total || '100%';
-    dlBannerSpinIcon.classList.add('hidden');
-
-    if (p.file_path) {
-      lastDownloadedFilePath = p.file_path;
-      openDownloadedFileBtn.classList.remove('hidden');
-      openDownloadedFolderBtn.classList.remove('hidden');
-    }
-    showToast("Tải về hoàn tất!");
-    return;
-  }
 
   // In-progress download
   downloadBanner.className = 'banner info';
@@ -1294,8 +1150,6 @@ async function executeDownload(kind) {
     return;
   }
 
-  lastDownloadedFilePath = selectedSavePath;
-
   // 2. Initialize progress UI banner
   downloadBanner.className = 'banner info';
   downloadBanner.classList.remove('hidden');
@@ -1314,8 +1168,9 @@ async function executeDownload(kind) {
   const url = currentData.webpage_url || `https://www.youtube.com/watch?v=${currentData.id}`;
   const cookiesBrowser = cookieSelect.value !== 'none' ? cookieSelect.value : null;
 
+  activeDownloads++;
   try {
-    const resultMsg = await callTauri('download_media', {
+    lastDownloadedFilePath = await callTauri('download_media', {
       url: url,
       kind: actualKind,
       outputPath: selectedSavePath,
@@ -1337,6 +1192,8 @@ async function executeDownload(kind) {
     dlStatStatus.textContent = err.toString();
     dlBannerSpinIcon.classList.add('hidden');
     showToast("Tải thất bại: " + err, true);
+  } finally {
+    activeDownloads--;
   }
 }
 
@@ -1344,7 +1201,6 @@ async function executeDownload(kind) {
 function updateTagCounter(tags) {
   const countEl = document.getElementById('tag-char-count');
   const badgeEl = document.getElementById('tag-limit-badge');
-  if (!countEl || !badgeEl) return;
 
   const totalLen = tags.join(', ').length;
   countEl.textContent = totalLen;
@@ -1448,8 +1304,8 @@ async function executeComparison() {
     compareTbody.innerHTML = `
       <tr>
         <td><strong>Kênh phát</strong></td>
-        <td>${d1.channel || d1.uploader || '--'}</td>
-        <td>${d2.channel || d2.uploader || '--'}</td>
+        <td>${escapeHtml(d1.channel || d1.uploader || '--')}</td>
+        <td>${escapeHtml(d2.channel || d2.uploader || '--')}</td>
       </tr>
       <tr>
         <td><strong>Lượt xem (Views)</strong></td>
@@ -1483,7 +1339,7 @@ async function executeComparison() {
       </tr>
       <tr>
         <td><strong>Tags dùng chung</strong></td>
-        <td colspan="2">${sharedTags.length > 0 ? sharedTags.map(t => `<span class="tag-badge">#${t}</span>`).join(' ') : 'Không có tag nào trùng lặp'}</td>
+        <td colspan="2">${sharedTags.length > 0 ? sharedTags.map(t => `<span class="tag-badge">#${escapeHtml(t)}</span>`).join(' ') : 'Không có tag nào trùng lặp'}</td>
       </tr>
     `;
 
@@ -1614,19 +1470,18 @@ function renderAuditResults(res) {
 
   list.forEach((v, idx) => {
     const tr = document.createElement('tr');
-    const thumbUrl = v.thumbnail_file || (v.id ? `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg` : '');
     const tabClass = v.tab === 'shorts' ? 'tab-badge-shorts' : (v.tab === 'streams' ? 'tab-badge-streams' : 'tab-badge-videos');
     tr.innerHTML = `
       <td>${idx + 1}</td>
-      <td><img src="${thumbUrl}" class="audit-thumb-mini" onerror="this.src='https://www.youtube.com/s/desktop/9963e639/img/favicon_144x144.png'" /></td>
+      <td><img src="https://i.ytimg.com/vi/${escapeHtml(v.id)}/hqdefault.jpg" data-fallback="${FALLBACK_ICON}" class="audit-thumb-mini" /></td>
       <td><span class="tab-badge ${tabClass}">${v.tab}</span></td>
       <td>
         <div style="font-weight: 600; font-size: 0.82rem; max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escapeHtml(v.title)}">
           ${escapeHtml(v.title)}
         </div>
-        <small style="color: var(--text-muted); font-size: 0.72rem;">ID: ${v.id} • ${v.duration_formatted || '--'}</small>
+        <small style="color: var(--text-muted); font-size: 0.72rem;">ID: ${escapeHtml(v.id)} • ${v.duration_formatted || '--'}</small>
       </td>
-      <td>${v.upload_date || '--'}</td>
+      <td>${escapeHtml(v.upload_date) || '--'}</td>
       <td style="font-weight: 700; color: var(--accent-primary);">${formatNumber(v.view_count)}</td>
       <td>${formatNumber(v.like_count)}</td>
       <td>${formatNumber(v.comment_count)}</td>
@@ -1719,9 +1574,9 @@ function renderThumbnailGallery(thumbs) {
     const card = document.createElement('div');
     card.className = 'thumb-card';
     card.innerHTML = `
-      <img src="${t.url}" loading="lazy" alt="Thumbnail" />
+      <img src="${escapeHtml(t.url)}" loading="lazy" alt="Thumbnail" />
       <div class="thumb-info">
-        <span>${t.id || 'image'}</span>
+        <span>${escapeHtml(t.id) || 'image'}</span>
         <strong>${t.width ? `${t.width}x${t.height}` : 'Auto'}</strong>
       </div>
     `;
@@ -1755,7 +1610,7 @@ function renderTags(tags) {
   tags.forEach(tag => {
     const badge = document.createElement('span');
     badge.className = 'tag-badge';
-    badge.innerHTML = `<span>#${tag}</span> <span class="copy-icon">📋</span>`;
+    badge.innerHTML = `<span>#${escapeHtml(tag)}</span> <span class="copy-icon">📋</span>`;
     badge.onclick = () => copyToClipboard(tag, `Đã sao chép tag: #${tag}`);
     container.appendChild(badge);
   });
@@ -1806,16 +1661,16 @@ function renderFormatsTable(formats, filter = 'all') {
       typeBadge = '<span class="format-pill">Khác</span>';
     }
 
-    const res = (f.width && f.height) ? `${f.width}x${f.height}` : (f.resolution || '--');
+    const res = (f.width && f.height) ? `${f.width}x${f.height}` : (escapeHtml(f.resolution) || '--');
     const fps = f.fps ? `${f.fps} fps` : '--';
-    const codecs = [f.vcodec !== 'none' ? f.vcodec : null, f.acodec !== 'none' ? f.acodec : null].filter(Boolean).join(' / ') || '--';
+    const codecs = escapeHtml([f.vcodec, f.acodec].filter(c => c && c !== 'none').join(' / ')) || '--';
     const bitrate = f.tbr ? `${Math.round(f.tbr)} kbps` : (f.vbr ? `${Math.round(f.vbr)} kbps` : (f.abr ? `${Math.round(f.abr)} kbps` : '--'));
     const size = f.filesize ? formatBytes(f.filesize) : (f.filesize_approx ? `~${formatBytes(f.filesize_approx)}` : '--');
 
     tr.innerHTML = `
-      <td><span class="code-text">${f.format_id || '--'}</span></td>
+      <td><span class="code-text">${escapeHtml(f.format_id) || '--'}</span></td>
       <td>${typeBadge}</td>
-      <td><strong>${(f.ext || '').toUpperCase()}</strong></td>
+      <td><strong>${escapeHtml(f.ext).toUpperCase()}</strong></td>
       <td>${res}</td>
       <td>${fps}</td>
       <td title="${codecs}">${codecs.length > 18 ? codecs.slice(0, 18) + '...' : codecs}</td>
@@ -1823,30 +1678,28 @@ function renderFormatsTable(formats, filter = 'all') {
       <td>${size}</td>
       <td>
         <div style="display: flex; gap: 6px; align-items: center;">
-          <button class="btn-primary btn-sm" onclick="downloadFormat('${f.format_id}')" title="Chọn thư mục lưu và tải format này bằng File Explorer">
+          <button class="btn-primary btn-sm" data-act="download" title="Chọn thư mục lưu và tải format này bằng File Explorer">
             ⬇️ Tải về
           </button>
-          <button class="btn-secondary btn-sm" onclick="copyStreamUrl('${f.url || ''}')" title="Sao chép Stream URL">
+          <button class="btn-secondary btn-sm" data-act="copy" title="Sao chép Stream URL">
             🔗 Copy
           </button>
         </div>
       </td>
     `;
+    tr.querySelector('[data-act="download"]').onclick = () => executeDownload('format_' + f.format_id);
+    tr.querySelector('[data-act="copy"]').onclick = () => copyStreamUrl(f.url);
     tbody.appendChild(tr);
   });
 }
 
-window.downloadFormat = function(formatId) {
-  executeDownload('format_' + formatId);
-};
-
-window.copyStreamUrl = function(url) {
+function copyStreamUrl(url) {
   if (url) {
     copyToClipboard(url, "Đã sao chép đường dẫn Stream trực tiếp!");
   } else {
     showToast("Không tìm thấy URL trực tiếp cho định dạng này", true);
   }
-};
+}
 
 function renderChapters(chapters) {
   const container = document.getElementById('chapters-list');
@@ -1861,15 +1714,16 @@ function renderChapters(chapters) {
     const item = document.createElement('div');
     item.className = 'chapter-item';
     const startStr = formatDuration(ch.start_time || 0);
-    const endStr = ch.end_time ? formatDuration(ch.end_time) : '';
+    const title = ch.title || `Chương ${idx + 1}`;
     const durSec = ch.end_time ? Math.round(ch.end_time - ch.start_time) : 0;
 
     item.innerHTML = `
       <span class="ch-time">${startStr}</span>
-      <span class="ch-title">${ch.title || `Chương ${idx + 1}`}</span>
+      <span class="ch-title">${escapeHtml(title)}</span>
       <span class="ch-dur">${durSec > 0 ? formatDuration(durSec) : ''}</span>
-      <button class="btn-secondary btn-sm" onclick="copyToClipboard('${startStr} ${ch.title}', 'Đã sao chép mốc chương!')">📋</button>
+      <button class="btn-secondary btn-sm">📋</button>
     `;
+    item.querySelector('button').onclick = () => copyToClipboard(`${startStr} ${title}`, "Đã sao chép mốc chương!");
     container.appendChild(item);
   });
 }
@@ -1933,7 +1787,7 @@ function saveToHistory(data, type = 'video', inputUrl = '') {
         }
       });
       if (!avatarUrl && thumbs.length > 0) avatarUrl = thumbs[thumbs.length - 1].url;
-      if (!avatarUrl) avatarUrl = 'https://www.youtube.com/s/desktop/9963e639/img/favicon_144x144.png';
+      if (!avatarUrl) avatarUrl = FALLBACK_ICON;
 
       const channelSubs = data.channel_follower_count 
         ? `${formatNumber(data.channel_follower_count)} người đăng ký` 
@@ -1999,7 +1853,7 @@ function openHistoryModal() {
       const row = document.createElement('div');
       row.className = 'history-item';
       row.innerHTML = `
-        <img class="${thumbClass}" src="${item.thumbnail || ''}" alt="thumb" onerror="this.src='https://www.youtube.com/s/desktop/9963e639/img/favicon_144x144.png'" />
+        <img class="${thumbClass}" src="${escapeHtml(item.thumbnail)}" data-fallback="${FALLBACK_ICON}" alt="thumb" />
         <div class="hist-info">
           <div class="hist-title">${badgeHtml} ${safeTitle}</div>
           <div class="hist-channel">${safeChannel} • ${item.date}</div>

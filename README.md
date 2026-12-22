@@ -43,11 +43,14 @@
 
 ## Cách chạy ứng dụng
 
-- **Cách 1**: Nhấp đúp chuột vào file `Chay_App.bat` tại thư mục `D:\YouTubeMetadataAnalyzer`.
-- **Cách 2**: Chạy trực tiếp file thực thi tại:
-  `D:\YouTubeMetadataAnalyzer\src-tauri\target\release\app.exe`
-- **Cách 3 (Dev)**:
-  Mở terminal tại `D:\YouTubeMetadataAnalyzer\src-tauri` và gõ:
+- **Người dùng**: tải bộ cài mới nhất tại trang [Releases](https://github.com/sellingmysoulz/ViewIndex/releases/latest).
+- **Dev**: đặt `yt-dlp.exe`, `ffmpeg.exe` và `deno.exe` vào `src-tauri/bin/`, rồi chạy trong thư mục `src-tauri`:
   ```bash
   cargo run --release
   ```
+
+## Khi YouTube chặn phân tích
+
+1. Bấm **Update yt-dlp** rồi thử lại.
+2. Đăng nhập YouTube trên **Firefox** rồi chọn Cookies: Firefox. Chrome, Edge và Brave trên Windows mã hóa cookie nên thường không đọc được.
+3. Tắt VPN/proxy hoặc đổi mạng.
